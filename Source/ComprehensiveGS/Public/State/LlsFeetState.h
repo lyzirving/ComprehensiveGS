@@ -52,9 +52,10 @@ struct COMPREHENSIVEGS_API FLlsFeetState
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Lls")
 	FQuat4f PelvisRotation{ForceInit};
 
-	/// Indicates whether a foot is planted or about to be planted during a stop. A value less than 0.5 means the foot is planted,
-	/// while a value greater than 0.5 means the foot is still in the air. It also determines which foot is planted (or about to be
-	/// planted). Positive values indicate that the right foot is planted and negative values indicate that the left foot is planted.
+	/// Indicates whether a foot is planted or about to be planted during a stop.
+	/// A value >= 0.5 means the foot is planted, and a value < 0.5 means the foot is still in the air.
+	/// It also determines which foot is planted (or about to be planted). 
+	/// Positive values indicate that the right foot is planted and negative values indicate that the left foot is planted.
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Lls", Meta = (ClampMin = -1, ClampMax = 1))
 	float FootPlantedAmount{0.0f};
 

@@ -49,3 +49,11 @@ FAnimInstanceProxy* ULlsLinkedAnimationInstance::CreateAnimInstanceProxy()
 	return new FLlsAnimationInstanceProxy(this);
 }
 
+void ULlsLinkedAnimationInstance::SetHipsDirection(ELlsHipsDirection NewHipsDirection)
+{
+	if (Parent.IsValid())
+	{
+		Parent->SetHipsDirection(NewHipsDirection);
+	}
+}
+

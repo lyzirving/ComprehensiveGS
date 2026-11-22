@@ -11,6 +11,7 @@
 #include "State/LlsGroundedState.h"
 #include "State/LlsFeetState.h"
 #include "State/LlsLeanState.h"
+#include "State/LlsTransitionsState.h"
 #include "Utility/LlsGameplayTags.h"
 
 #include "LlsAnimationInstance.generated.h"
@@ -70,6 +71,12 @@ protected:
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "State", Transient)
 	FGameplayTag Gait{LlsGaitTags::Walking};
 
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "State", Transient)
+	FGameplayTag Stance{LlsStanceTags::Standing};
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "State", Transient)
+	FLlsTransitionsState TransitionsState;
+
 public:
 	virtual FAnimInstanceProxy* CreateAnimInstanceProxy() override;
 	
@@ -81,10 +88,28 @@ public:
 
 	virtual void NativePostUpdateAnimation();
 
+public:
+	UFUNCTION(BlueprintCallable, Category = "Lls|Animation Instance", Meta = (BlueprintThreadSafe))
+	void PlayTransitionAnimation(UAnimSequenceBase* Sequence, float BlendInDuration = 0.2f, float BlendOutDuration = 0.2f,
+	                             float PlayRate = 1.0f, float StartTime = 0.0f, bool bFromStandingIdleOnly = false);
+
+	UFUNCTION(BlueprintCallable, Category = "Lls|Animation Instance", Meta = (BlueprintThreadSafe))
+	void StopTransitionAnimations(float BlendOutDuration = -1.0f);
+
+protected:
+	UFUNCTION(BlueprintCallable, Category = "Lls|Animation Instance", Meta = (BlueprintThreadSafe))
+	void SetHipsDirection(ELlsHipsDirection NewHipsDirection);
+
 private:	
+	void PlayQueuedTransitionAnimation();
+
+	void StopQueuedTransitionAnimations();
+
 	void RefreshViewOnGameThread();
 
 	void RefreshLocomotionOnGameThread();
+	
+	void RefreshFeetOnGameThread();
 
 	void RefreshPose();
 
@@ -108,3 +133,8 @@ private:
 
 	FVector3f GetVelocity() const;
 };
+
+inline void ULlsAnimationInstance::SetHipsDirection(ELlsHipsDirection NewHipsDirection)
+{
+	GroundedState.HipsDirection = NewHipsDirection;
+}

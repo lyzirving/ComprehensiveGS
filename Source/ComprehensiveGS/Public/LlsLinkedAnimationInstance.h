@@ -29,6 +29,9 @@ public:
 protected:
 	virtual FAnimInstanceProxy* CreateAnimInstanceProxy() override;
 
+	UFUNCTION(BlueprintCallable, Category = "Lls|Linked Animation Instance", Meta = (BlueprintThreadSafe))
+	void SetHipsDirection(ELlsHipsDirection NewHipsDirection);
+
 protected:
 	/// Use this function with caution to read your custom variables using the property access system. It is only safe to read variables
 	/// that change inside UAlsAnimationInstance::NativeUpdateAnimation() because this function is guaranteed to be called before

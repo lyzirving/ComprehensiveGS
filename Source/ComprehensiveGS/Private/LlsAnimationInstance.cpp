@@ -6,10 +6,13 @@
 
 #include "Logging/LogMacros.h"
 #include "Logging/LogVerbosity.h"
+
 #include "Utility/LlsConstants.h"
 #include "Utility/LlsMath.h"
 #include "Utility/LlsGameplayTags.h"
 #include "Utility/LlsPrivateMemberAccessor.h"
+#include "Utility/VectorExtension.h"
+#include "Utility/LlsMontageUtility.h"
 
 #include "Settings/LlsAnimationInstanceSettings.h"
 
@@ -23,7 +26,6 @@
 #include "GameFramework/CharacterMovementComponent.h"
 #include "GameFramework/WorldSettings.h"
 #include "Math/SpringMath.h"
-#include "Utility/VectorExtension.h"
 
 #include UE_INLINE_GENERATED_CPP_BY_NAME(LlsAnimationInstance)
 
@@ -55,6 +57,43 @@ void ULlsAnimationInstance::NativeUpdateAnimation(float DeltaTime)
 
 	RefreshViewOnGameThread();
     RefreshLocomotionOnGameThread();
+	RefreshFeetOnGameThread();
+}
+
+void ULlsAnimationInstance::PlayQueuedTransitionAnimation()
+{
+	check(IsInGameThread())
+
+	if (TransitionsState.bStopTransitionsQueued || !IsValid(TransitionsState.QueuedTransitionSequence))
+	{
+		return;
+	}
+
+	PlaySlotAnimationAsDynamicMontage(TransitionsState.QueuedTransitionSequence, ULlsConstants::TransitionSlotName(),
+	                                  TransitionsState.QueuedTransitionBlendInDuration, TransitionsState.QueuedTransitionBlendOutDuration,
+	                                  TransitionsState.QueuedTransitionPlayRate, 1, 0.0f, TransitionsState.QueuedTransitionStartTime);
+
+	TransitionsState.QueuedTransitionSequence = nullptr;
+	TransitionsState.QueuedTransitionBlendInDuration = 0.0f;
+	TransitionsState.QueuedTransitionBlendOutDuration = 0.0f;
+	TransitionsState.QueuedTransitionPlayRate = 1.0f;
+	TransitionsState.QueuedTransitionStartTime = 0.0f;
+}
+
+void ULlsAnimationInstance::StopQueuedTransitionAnimations()
+{
+	check(IsInGameThread())
+
+	if (!TransitionsState.bStopTransitionsQueued)
+	{
+		return;
+	}
+
+	ULlsMontageUtility::StopMontagesWithSlot(this, ULlsConstants::TransitionSlotName(),
+	                                         TransitionsState.QueuedStopTransitionsBlendOutDuration);
+
+	TransitionsState.bStopTransitionsQueued = false;
+	TransitionsState.QueuedStopTransitionsBlendOutDuration = -1.0f;
 }
 
 void ULlsAnimationInstance::RefreshViewOnGameThread()
@@ -134,6 +173,58 @@ void ULlsAnimationInstance::RefreshLocomotionOnGameThread()
 	LocomotionState.CapsuleHalfHeight = Capsule->GetScaledCapsuleHalfHeight();
 }
 
+void ULlsAnimationInstance::RefreshFeetOnGameThread()
+{
+	check(IsInGameThread());
+
+	const auto* Mesh{GetSkelMeshComponent()};
+	const auto PelvisTransform{Mesh->GetSocketTransform(ULlsConstants::PelvisBoneName(), RTS_Component)};
+
+	if (bPendingUpdate)
+	{
+		FeetState.bValid = false;
+		FeetState.bBecameValid = false;
+	}
+	else if (!FeetState.bValid)
+	{
+		// USkinnedMeshComponent::GetSocketTransform() can return an invalid transform in some cases, so we need to check this.
+		// Ideally, we should use USkinnedMeshComponent.::bHasValidBoneTransform here instead, but it can't be accessed.
+		// TODO Wait for https://github.com/EpicGames/UnrealEngine/pull/14322 to be merged into the engine.
+
+		if (PelvisTransform.EqualsNoScale(FTransform::Identity))
+		{
+			return;
+		}
+
+		FeetState.bValid = true;
+		FeetState.bBecameValid = true;
+	}
+	else
+	{
+		FeetState.bBecameValid = false;
+	}
+
+	FeetState.PelvisRotation = FQuat4f{PelvisTransform.GetRotation()};
+
+	const auto FootLeftTargetTransform{
+		Mesh->GetSocketTransform(Settings->General.bUseFootIkBones
+			                         ? ULlsConstants::FootLeftIkBoneName()
+			                         : ULlsConstants::FootLeftVirtualBoneName())
+	};
+
+	FeetState.Left.TargetLocationWorldSpace = FootLeftTargetTransform.GetLocation();
+	FeetState.Left.TargetRotationWorldSpace = FootLeftTargetTransform.GetRotation();
+
+	const auto FootRightTargetTransform{
+		Mesh->GetSocketTransform(Settings->General.bUseFootIkBones
+			                         ? ULlsConstants::FootRightIkBoneName()
+			                         : ULlsConstants::FootRightVirtualBoneName())
+	};
+
+	FeetState.Right.TargetLocationWorldSpace = FootRightTargetTransform.GetLocation();
+	FeetState.Right.TargetRotationWorldSpace = FootRightTargetTransform.GetRotation();
+}
+
 void ULlsAnimationInstance::NativeThreadSafeUpdateAnimation(float DeltaTime)
 {
     Super::NativeThreadSafeUpdateAnimation(DeltaTime);
@@ -156,13 +247,50 @@ void ULlsAnimationInstance::NativePostUpdateAnimation()
 	if (!IsValid(Settings) || !IsValid(Character))
 	{
 		return;
-	}	
+	}
+
+	PlayQueuedTransitionAnimation();
+	StopQueuedTransitionAnimations();
 
 	// Reset bPendingUpdate only when all components have been registered to
 	// ensure that all data the animation instance depends on is up to date.
 
 	bPendingUpdate = !Character->HasActorRegisteredAllComponents();
 }
+
+void ULlsAnimationInstance::PlayTransitionAnimation(UAnimSequenceBase *Sequence, float BlendInDuration, 
+	float BlendOutDuration, float PlayRate, float StartTime, bool bFromStandingIdleOnly)
+{
+	if (bFromStandingIdleOnly && (LocomotionState.bMoving || Stance != LlsStanceTags::Standing))
+	{
+		return;
+	}
+
+	// Animation montages can't be played in the worker thread, so queue them up to play later in the game thread.
+
+	TransitionsState.QueuedTransitionSequence = Sequence;
+	TransitionsState.QueuedTransitionBlendInDuration = BlendInDuration;
+	TransitionsState.QueuedTransitionBlendOutDuration = BlendOutDuration;
+	TransitionsState.QueuedTransitionPlayRate = PlayRate;
+	TransitionsState.QueuedTransitionStartTime = StartTime;
+
+	if (IsInGameThread())
+	{
+		PlayQueuedTransitionAnimation();
+	}
+}
+
+void ULlsAnimationInstance::StopTransitionAnimations(float BlendOutDuration)
+{
+	TransitionsState.bStopTransitionsQueued = true;
+	TransitionsState.QueuedStopTransitionsBlendOutDuration = BlendOutDuration;
+
+	if (IsInGameThread())
+	{
+		StopQueuedTransitionAnimations();
+	}
+}
+
 
 void ULlsAnimationInstance::RefreshPose()
 {       
@@ -435,6 +563,11 @@ void ULlsAnimationInstance::RefreshVelocityBlend()
 
 void ULlsAnimationInstance::RefreshFeet(float DeltaTime)
 {
+	if (!FeetState.bValid)
+	{
+		return;
+	}
+	
 	FeetState.FootPlantedAmount = FMath::Clamp(GetCurveValue(ULlsConstants::FootPlantedCurveName()), -1.0f, 1.0f);
 	FeetState.FeetCrossingAmount = FMath::Clamp(GetCurveValue(ULlsConstants::FeetCrossingCurveName()), 0.0f, 1.0f);	
 }
