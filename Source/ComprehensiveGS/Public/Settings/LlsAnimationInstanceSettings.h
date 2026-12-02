@@ -5,6 +5,7 @@
 #include "LlsGeneralAnimationSettings.h"
 #include "LlsStandingSettings.h"
 #include "LlsGroundedSettings.h"
+#include "LlsFootLockSettings.h"
 
 #include "LlsAnimationInstanceSettings.generated.h"
 
@@ -22,4 +23,7 @@ public:
 
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Settings")
 	FLlsGroundedSettings Grounded;
+
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Settings")
+	FLlsFootLockSettings FootLock;
 };

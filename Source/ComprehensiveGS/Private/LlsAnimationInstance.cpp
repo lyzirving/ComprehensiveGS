@@ -42,6 +42,50 @@ void ULlsAnimationInstance::NativeInitializeAnimation()
     Super::NativeInitializeAnimation();
 
     Character = Cast<ALlsCharacter>(TryGetPawnOwner());
+
+	const auto* Mesh{GetSkelMeshComponent()};
+
+	if (IsValid(Mesh) && IsValid(Mesh->GetSkinnedAsset()))
+	{
+		const auto& ReferenceSkeleton{Mesh->GetSkinnedAsset()->GetRefSkeleton()};
+		const auto PelvisBoneIndex{ReferenceSkeleton.FindBoneIndex(ULlsConstants::PelvisBoneName())};
+
+		static const auto GetThighAxis{
+			[](const FReferenceSkeleton& ReferenceSkeleton, const FName FootBoneName,
+			   const int32 PelvisBoneIndex, FVector3f& ThighAxisPelvisSpace)
+			{
+				auto ParentBoneIndex{ReferenceSkeleton.FindBoneIndex(FootBoneName)};
+				if (ParentBoneIndex < 0)
+				{
+					return;
+				}
+
+				while (true)
+				{
+					const auto NextParentBoneIndex{ReferenceSkeleton.GetParentIndex(ParentBoneIndex)};
+					if (NextParentBoneIndex <= 0)
+					{
+						return;
+					}
+
+					if (NextParentBoneIndex == PelvisBoneIndex)
+					{
+						break;
+					}
+
+					ParentBoneIndex = NextParentBoneIndex;
+				}
+
+				const auto& ThighTransform{ReferenceSkeleton.GetRefBonePose()[ParentBoneIndex]};
+
+				ThighAxisPelvisSpace = FVector3f{ThighTransform.GetLocation()};
+				ThighAxisPelvisSpace.Normalize();
+			}
+		};
+
+		GetThighAxis(ReferenceSkeleton, ULlsConstants::FootLeftBoneName(), PelvisBoneIndex, FeetState.Left.ThighAxisPelvisSpace);
+		GetThighAxis(ReferenceSkeleton, ULlsConstants::FootRightBoneName(), PelvisBoneIndex, FeetState.Right.ThighAxisPelvisSpace);
+	}
 }
 
 void ULlsAnimationInstance::NativeUpdateAnimation(float DeltaTime)
@@ -256,6 +300,8 @@ void ULlsAnimationInstance::NativePostUpdateAnimation()
 	// ensure that all data the animation instance depends on is up to date.
 
 	bPendingUpdate = !Character->HasActorRegisteredAllComponents();
+
+	DrawFootLockDebug();
 }
 
 void ULlsAnimationInstance::PlayTransitionAnimation(UAnimSequenceBase *Sequence, float BlendInDuration, 
@@ -291,6 +337,15 @@ void ULlsAnimationInstance::StopTransitionAnimations(float BlendOutDuration)
 	}
 }
 
+FVector ULlsAnimationInstance::GetFootFinalLocation(bool bLeft) const
+{
+	return FVector{bLeft ? FeetState.Left.FinalLocation : FeetState.Right.FinalLocation};
+}
+
+FRotator ULlsAnimationInstance::GetFootFinalRotation(bool bLeft) const
+{
+	return FRotator{FQuat{bLeft ? FeetState.Left.FinalRotation : FeetState.Right.FinalRotation}};
+}
 
 void ULlsAnimationInstance::RefreshPose()
 {       
@@ -570,6 +625,200 @@ void ULlsAnimationInstance::RefreshFeet(float DeltaTime)
 	
 	FeetState.FootPlantedAmount = FMath::Clamp(GetCurveValue(ULlsConstants::FootPlantedCurveName()), -1.0f, 1.0f);
 	FeetState.FeetCrossingAmount = FMath::Clamp(GetCurveValue(ULlsConstants::FeetCrossingCurveName()), 0.0f, 1.0f);	
+
+	const auto ComponentTransform{GetProxyOnAnyThread<FAnimInstanceProxy>().GetComponentTransform()};
+
+	FLlsFootUpdateContext Context{
+		.ComponentTransform{ComponentTransform},
+		.ComponentTransformInverse{ComponentTransform.Inverse()},
+		.DeltaTime = DeltaTime
+	};
+
+	Context.FootState = &FeetState.Left;	
+	Context.IkAmount = FMath::Clamp(GetCurveValue(ULlsConstants::FootLeftIkCurveName()), 0.0f, 1.0f);
+	Context.LockAmount = FMath::Clamp(GetCurveValue(ULlsConstants::FootLeftLockCurveName()), 0.0f, 1.0f);
+
+	ProcessFootLockTeleport(Context);
+	//ProcessFootLockBaseChange(Context);
+	RefreshFootLock(Context);
+
+	Context.FootState = &FeetState.Right;
+	Context.IkAmount = FMath::Clamp(GetCurveValue(ULlsConstants::FootRightIkCurveName()), 0.0f, 1.0f);
+	Context.LockAmount = FMath::Clamp(GetCurveValue(ULlsConstants::FootRightLockCurveName()), 0.0f, 1.0f);
+
+	ProcessFootLockTeleport(Context);
+	//ProcessFootLockBaseChange(Context);
+	RefreshFootLock(Context);
+}
+
+void ULlsAnimationInstance::ProcessFootLockTeleport(const FLlsFootUpdateContext& Context) const
+{
+	auto& FootState{*Context.FootState};
+
+	// If teleportation happens within 0.2 seconds, recalculate the world space using component space.
+	if (FeetState.bBecameValid || GetWorld()->TimeSince(TeleportedTime) > 0.2f ||
+	    !FAnimWeight::IsRelevant(Context.IkAmount * FootState.LockAmount))
+	{
+		return;
+	}
+
+	FootState.LockLocationWorldSpace = Context.ComponentTransform.TransformPosition(FVector{FootState.LockLocation});
+	FootState.LockRotationWorldSpace = Context.ComponentTransform.TransformRotation(FQuat{FootState.LockRotation});
+}
+
+void ULlsAnimationInstance::RefreshFootLock(const FLlsFootUpdateContext& Context) const
+{
+	auto& FootState{*Context.FootState};
+	// LockAmount is from animation curve, and only be ticked in work thread.
+	auto NewLockAmount{Context.LockAmount};
+
+	if (LocomotionState.bMovingSmooth || LocomotionMode != LlsLocomotionModeTags::Grounded)
+	{
+		// Smoothly override the previous value and disable foot lock if the character is moving or in the air,
+		// instead of relying on the curve value from the animation blueprint.
+
+		// If charcater is on the groumd, lock will be disabled after 1 / 5 = 0.2s.
+		// If character is in the air, lock will be disabled after 1 / 0.6 = 1.666s.
+		static constexpr auto MovingDecreaseSpeed{5.0f};
+		static constexpr auto NotGroundedDecreaseSpeed{0.6f};
+
+		// If this this the first frame since the pose is valid, there is no valid previous lock amount, so we use 0.0f.
+		// NewLockAmount ≤ Prev - dt × speed
+		NewLockAmount = FeetState.bBecameValid
+			                ? 0.0f
+			                : FMath::Max(0.0f, FMath::Min(
+				                             NewLockAmount,
+				                             FootState.LockAmount - Context.DeltaTime *
+				                             (LocomotionState.bMovingSmooth ? MovingDecreaseSpeed : NotGroundedDecreaseSpeed)));
+	}
+
+	if (!Settings->FootLock.bAllowFootLock || !FAnimWeight::IsRelevant(Context.IkAmount * NewLockAmount))
+	{
+		if (FootState.LockAmount > 0.0f)
+		{
+			FootState.LockAmount = 0.0f;
+
+			FootState.LockLocationWorldSpace = FVector::ZeroVector;
+			FootState.LockRotationWorldSpace = FQuat::Identity;
+
+			FootState.LockLocationMovementBaseSpace = FVector3f::ZeroVector;
+			FootState.LockRotationMovementBaseSpace = FQuat4f::Identity;
+
+			FootState.LockLocation = FVector3f::ZeroVector;
+			FootState.LockRotation = FQuat4f::Identity;
+		}
+
+		FootState.FinalLocation = FVector3f{Context.ComponentTransformInverse.TransformPosition(FootState.TargetLocationWorldSpace)};
+		FootState.FinalRotation = FQuat4f{Context.ComponentTransformInverse.TransformRotation(FootState.TargetRotationWorldSpace)};
+		return;
+	}
+
+	const auto bNewAmountEqualOne{FAnimWeight::IsFullWeight(NewLockAmount)};
+	const auto bNewAmountGreaterThanPrevious{NewLockAmount > FootState.LockAmount};
+
+	// Update the foot lock amount only if the new amount is less than the current amount or equal to 1. This
+	// allows the foot to blend out from a locked location or lock to a new location, but never blend in.
+
+	if (bNewAmountEqualOne)
+	{
+		if (bNewAmountGreaterThanPrevious)
+		{
+			// If the new foot lock amount is 1 and the previous amount is less than 1, then save the new foot lock location and rotation.
+
+			FVector TargetLocation;
+			FQuat TargetRotation;
+
+			if (FeetState.bBecameValid)
+			{
+				TargetLocation = FootState.TargetLocationWorldSpace;
+				TargetRotation = FootState.TargetRotationWorldSpace;
+			}
+			else
+			{
+				// We use the final transform here (the transform of the foot from the previous frame, but
+				// without the foot IK applied), since using the target transform may cause the foot to teleport.
+
+				TargetLocation = Context.ComponentTransform.TransformPosition(FVector{FootState.FinalLocation});
+				TargetRotation = Context.ComponentTransform.TransformRotation(FQuat{FootState.FinalRotation});
+			}					
+
+			// If last frame's lock amount is weak, we can only change the lock points.
+			if (FootState.LockAmount <= 0.9f)
+			{
+				// Keep the same lock location and rotation when the previous lock
+				// amount is close to 1 to get rid of the foot "teleportation" issue.
+
+				FootState.LockLocationWorldSpace = TargetLocation;
+				FootState.LockRotationWorldSpace = TargetRotation;
+
+				FootState.LockLocation =
+					FVector3f{Context.ComponentTransformInverse.TransformPosition(FootState.LockLocationWorldSpace)};
+
+				FootState.LockRotation =
+					FQuat4f{Context.ComponentTransformInverse.TransformRotation(FootState.LockRotationWorldSpace)};
+			}
+		}
+
+		FootState.LockAmount = 1.0f;
+	}
+	else if (!bNewAmountGreaterThanPrevious)
+	{
+		FootState.LockAmount = NewLockAmount;
+	}
+
+	FootState.LockLocation = FVector3f{Context.ComponentTransformInverse.TransformPosition(FootState.LockLocationWorldSpace)};
+	FootState.LockRotation = FQuat4f{Context.ComponentTransformInverse.TransformRotation(FootState.LockRotationWorldSpace)};
+
+	ConstrainFootLock(FootState);
+
+	const auto FinalLocation{FMath::Lerp(FootState.TargetLocationWorldSpace, FootState.LockLocationWorldSpace, FootState.LockAmount)};
+
+	auto FinalRotation{FQuat::FastLerp(FootState.TargetRotationWorldSpace, FootState.LockRotationWorldSpace, FootState.LockAmount)};
+	FinalRotation.Normalize();
+
+	FootState.FinalLocation = FVector3f{Context.ComponentTransformInverse.TransformPosition(FinalLocation)};
+	FootState.FinalRotation = FQuat4f{Context.ComponentTransformInverse.TransformRotation(FinalRotation)};
+}
+
+void ULlsAnimationInstance::ConstrainFootLock(FLlsFootState &FootState) const
+{
+	// Limit the location of the locked foot to prevent legs from twisting into a spiral when the character rotates quickly.
+
+	// FeetState.PelvisRotation is assgined in RefreshFeetOnGameThread(), and it's in component space.
+	// RotateVector translate ThighAxis in pelvis space to component space.
+	const auto ThighAxis{FeetState.PelvisRotation.RotateVector(FootState.ThighAxisPelvisSpace)};
+	const auto ThighDeltaAngle{UVectorExtension::AngleBetweenSignedXY(ThighAxis, FootState.LockLocation)};
+
+	if (FMath::Abs(ThighDeltaAngle) > Settings->FootLock.ThighAngleLimit + UE_KINDA_SMALL_NUMBER)
+	{
+		const auto ClampedAngle{FMath::Clamp(ThighDeltaAngle, -Settings->FootLock.ThighAngleLimit, Settings->FootLock.ThighAngleLimit)};
+		const FQuat4f OffsetRotation{FVector3f::UpVector, FMath::DegreesToRadians(ClampedAngle - ThighDeltaAngle)};
+
+		FootState.LockLocation = OffsetRotation.RotateVector(FootState.LockLocation);
+		FootState.LockRotation = OffsetRotation * FootState.LockRotation;
+		FootState.LockRotation.Normalize();
+
+		const auto& ComponentTransform{GetProxyOnAnyThread<FAnimInstanceProxy>().GetComponentTransform()};
+
+		FootState.LockLocationWorldSpace = ComponentTransform.TransformPosition(FVector{FootState.LockLocation});
+		FootState.LockRotationWorldSpace = ComponentTransform.TransformRotation(FQuat{FootState.LockRotation});
+	}
+
+	// Limit the rotation of the locked foot.
+
+	const auto FootDeltaAngle{
+		FMath::RadiansToDegrees(
+			FQuat4f{FootState.LockRotationWorldSpace * FootState.TargetRotationWorldSpace.Inverse()}
+			.GetTwistAngle(FVector3f::UpVector))
+	};
+
+	if (FMath::Abs(FootDeltaAngle) > Settings->FootLock.FootAngleLimit + UE_KINDA_SMALL_NUMBER)
+	{
+		const auto ClampedAngle{FMath::Clamp(FootDeltaAngle, -Settings->FootLock.FootAngleLimit, Settings->FootLock.FootAngleLimit)};
+		const FQuat4f OffsetRotation{FVector3f::UpVector, FMath::DegreesToRadians(ClampedAngle - FootDeltaAngle)};
+
+		FootState.LockRotationWorldSpace = FQuat{OffsetRotation} * FootState.LockRotationWorldSpace;
+	}
 }
 
 FVector2f ULlsAnimationInstance::GetAccelerationAmount() const
@@ -598,4 +847,46 @@ FVector2f ULlsAnimationInstance::GetAccelerationAmount() const
 FVector3f ULlsAnimationInstance::GetVelocity() const
 {
 	return FVector3f{LocomotionState.RotationQuaternionWorldSpace.UnrotateVector(LocomotionState.VelocityWorldSpace)};
+}
+
+void ULlsAnimationInstance::DrawFootLockDebug()
+{
+	if(!FeetState.bValid)
+	{
+		return;
+	}
+
+	const auto* Mesh{GetSkelMeshComponent()};
+    if (!IsValid(Mesh))
+    {
+        return;
+    }
+
+	const auto* World{Mesh->GetWorld()};
+    if (!IsValid(World))
+    {
+        return;
+    }
+
+	const auto& ComponentTransform{Mesh->GetComponentTransform()};
+
+	const FLlsFootState* Feet[2]{&FeetState.Left, &FeetState.Right};
+	for (const auto* Foot : Feet)
+    {
+		// if (Foot->LockAmount <= 0.0f)
+        // {
+        //     continue;
+        // }
+
+		//const FVector LockPoint{Foot->LockLocationWorldSpace};     // 🔴 
+        //const FVector TargetPoint{Foot->TargetLocationWorldSpace}; // 🟢
+        const FVector FinalPoint{ComponentTransform.TransformPosition(FVector{Foot->FinalLocation})};
+
+		//DrawDebugSphere(World, LockPoint,   4.0f, 8, FColor::Red);
+        //DrawDebugSphere(World, TargetPoint, 4.0f, 8, FColor::Green);
+        DrawDebugSphere(World, FinalPoint,  15.0f, 8, FColor::Orange); 
+
+		//DrawDebugLine(World, LockPoint, TargetPoint, FColor::Yellow, false, -1.0f, 0, 1.5f);
+		//DrawDebugLine(World, TargetPoint, FinalPoint, FColor::Cyan, false, -1.0f, 0, 3.0f);
+	}
 }

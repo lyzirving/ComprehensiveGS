@@ -13,15 +13,23 @@ struct COMPREHENSIVEGS_API FLlsFootState
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Lls")
 	FVector3f ThighAxisPelvisSpace{ForceInit};
 
+	// Value is assgined in game thread from skeleton in RefreshFeetOnGameThread().
+	// It is the animation's ideal position.
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Lls")
 	FVector TargetLocationWorldSpace{ForceInit};
 
+	// Value is assgined in game thread from skeleton in RefreshFeetOnGameThread().
+	// It is the animation's ideal rotation.
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Lls")
 	FQuat TargetRotationWorldSpace{ForceInit};
 
+	// Value is assgined in work thread by RefreshFeet().
+	// It is the ideal lock position.
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Lls")
 	FVector LockLocationWorldSpace{ForceInit};
 
+	// Value is assgined in work thread by RefreshFeet().
+	// It is the ideal lock rotation.
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Lls")
 	FQuat LockRotationWorldSpace{ForceInit};
 
@@ -31,15 +39,19 @@ struct COMPREHENSIVEGS_API FLlsFootState
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Lls")
 	FQuat4f LockRotationMovementBaseSpace{ForceInit};
 
+	// Used as authority when teleporting.
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Lls")
 	FVector3f LockLocation{ForceInit};
 
+	// Used as authority when teleporting.
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Lls")
 	FQuat4f LockRotation{ForceInit};
 
+	// Foot's actual position in component space,  and will be assgined to ControlRig.
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Lls")
 	FVector3f FinalLocation{ForceInit};
 
+	// Foot's actual rotation in component space,  and will be assgined to ControlRig.
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Lls")
 	FQuat4f FinalRotation{ForceInit};
 };

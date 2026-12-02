@@ -39,6 +39,10 @@ protected:
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "State", Transient)
 	uint8 bPendingUpdate : 1 {true};
 
+	/// Time of the last teleportation event.
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "State", Transient, Meta = (ClampMin = 0))
+	double TeleportedTime{0.0f};
+
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "State", Transient)
 	FLlsLocomotionAnimationState LocomotionState;
 
@@ -65,6 +69,9 @@ protected:
 
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "State", Transient)
 	FGameplayTag RotationMode{LlsRotationModeTags::ViewDirection};
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "State", Transient)
+	FGameplayTag LocomotionMode{LlsLocomotionModeTags::Grounded};
 
 	// The gait the character is *actually* in, derived from the real movement speed.
 	// It can lag behind MaxAllowedGait while the character accelerates or decelerates.
@@ -95,6 +102,16 @@ public:
 
 	UFUNCTION(BlueprintCallable, Category = "Lls|Animation Instance", Meta = (BlueprintThreadSafe))
 	void StopTransitionAnimations(float BlendOutDuration = -1.0f);
+
+	UFUNCTION(BlueprintPure, Category = "Lls|Animation Instance", Meta = (BlueprintThreadSafe))
+	FVector GetFootFinalLocation(bool bLeft) const;
+
+	UFUNCTION(BlueprintPure, Category = "Lls|Animation Instance", Meta = (BlueprintThreadSafe))
+	FRotator GetFootFinalRotation(bool bLeft) const;
+
+public:
+	void MarkPendingUpdate();
+	void MarkTeleported();
 
 protected:
 	UFUNCTION(BlueprintCallable, Category = "Lls|Animation Instance", Meta = (BlueprintThreadSafe))
@@ -129,12 +146,30 @@ private:
 
 	void RefreshFeet(float DeltaTime);
 
+	void ProcessFootLockTeleport(const FLlsFootUpdateContext& Context) const;
+
+	void RefreshFootLock(const FLlsFootUpdateContext& Context) const;
+
+	void ConstrainFootLock(FLlsFootState& FootState) const;
+
 	FVector2f GetAccelerationAmount() const;
 
 	FVector3f GetVelocity() const;
+
+	void DrawFootLockDebug();
 };
 
 inline void ULlsAnimationInstance::SetHipsDirection(ELlsHipsDirection NewHipsDirection)
 {
 	GroundedState.HipsDirection = NewHipsDirection;
+}
+
+inline void ULlsAnimationInstance::MarkPendingUpdate()
+{
+	bPendingUpdate |= true;
+}
+
+inline void ULlsAnimationInstance::MarkTeleported()
+{
+	TeleportedTime = GetWorld()->GetTimeSeconds();
 }
